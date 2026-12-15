@@ -1,5 +1,5 @@
 /* Receive path shared by the SDR tools whose driver delivers samples in a
- * callback (airspy_to_vrt, airspyhf_to_vrt).
+ * callback (airspy_to_vrt, airspyhf_to_vrt, rtlsdr_to_vrt).
  *
  * Samples travel from the driver's callback thread to the main loop in whole
  * transfer blocks. Every block carries the index of its first sample on the
@@ -7,7 +7,8 @@
  * way, so packet timestamps follow the sample clock across a gap.
  *
  * The wall clock is read once, for the first block. All later timestamps are
- * counted in samples from there, with vrt_time_add_samples().
+ * counted in samples from there, with vrt_time_add_samples(). Drivers that do
+ * not report lost samples need vrt-rx-clock.h on top, which corrects the start.
  */
 
 #ifndef _VRTRXQUEUE_H

@@ -9,14 +9,15 @@
 #include <boost/program_options.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/algorithm/string.hpp>
-#include <boost/circular_buffer.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <complex>
 #include <csignal>
 #include <fstream>
 #include <iostream>
 #include <thread>
+#include <vector>
 
 #include <zmq.h>
 #include <assert.h>
@@ -38,26 +39,37 @@
 
 // VRT tools functions
 #include "vrt-tools.h"
+#include "vrt-rx-clock.h"
+#include "vrt-rx-queue.h"
 
 #define DEFAULT_SAMPLE_RATE     1000000
-// #define DEFAULT_BUF_LENGTH      (16 * 16384)
-// #define DEFAULT_BUF_LENGTH      (8 * 16384)
-#define DEFAULT_BUF_LENGTH      (20480)
 
-#define MINIMAL_BUF_LENGTH      512
-#define MAXIMAL_BUF_LENGTH      (256 * 16384)
+// 32 transfers of 16 ms at 2.048 Msps: the dongle itself buffers next to
+// nothing, so this is how long the callback can be held up without losing
+// samples. librtlsdr ignores a length that is not a multiple of 512 bytes.
+#define NUM_TRANSFERS           32
+#define TRANSFER_LENGTH         (64 * 1024)
 
-static int do_exit = 0;
-static uint32_t bytes_to_read = 0;
 static rtlsdr_dev_t *dev = NULL;
-
-int n_read;
-uint8_t *rtl_buffer;
-uint32_t out_block_size = DEFAULT_BUF_LENGTH;
 
 unsigned long long num_total_samps = 0;
 
 namespace po = boost::program_options;
+
+struct rtl_rx_state {
+    vrt_rx_queue queue;
+    vrt_rx_clock clock;
+
+    // Used by the callback thread only.
+    std::vector<int16_t> converted;
+
+    std::atomic<bool> finished{false};
+
+    explicit rtl_rx_state(uint32_t rate) : clock(rate, 2*NUM_TRANSFERS)
+    {
+        queue.rate = rate;
+    }
+};
 
 static bool stop_signal_called = false;
 void sig_int_handler(int)
@@ -78,6 +90,19 @@ inline float get_abs_val(std::complex<int16_t> t)
 inline float get_abs_val(std::complex<int8_t> t)
 {
     return std::fabs(t.real());
+}
+
+void rx_callback(unsigned char* buf, uint32_t len, void* ctx)
+{
+    const vrt_rx_arrival arrival = vrt_rx_arrival_now();
+
+    rtl_rx_state* rx = (rtl_rx_state*)ctx;
+
+    rx->converted.resize(len);
+    for (uint32_t i = 0; i < len; i++)
+        rx->converted[i] = (int16_t)buf[i] - 127;
+
+    vrt_rx_push_clocked(&rx->queue, &rx->clock, arrival, rx->converted.data(), len/2);
 }
 
 int main(int argc, char* argv[])
@@ -185,23 +210,9 @@ int main(int argc, char* argv[])
 
     // create an rtlsdr device
 
-    int r, opt;
+    int r;
     int ppm_error = 0;
-    int sync_mode = 0;
     int dev_index = 0;
-
-    if (out_block_size < MINIMAL_BUF_LENGTH ||
-        out_block_size > MAXIMAL_BUF_LENGTH ) {
-        fprintf(stderr,
-            "Output block size wrong value, falling back to default\n");
-        fprintf(stderr,
-            "Minimal length: %u\n", MINIMAL_BUF_LENGTH);
-        fprintf(stderr,
-            "Maximal length: %u\n", MAXIMAL_BUF_LENGTH);
-        out_block_size = DEFAULT_BUF_LENGTH;
-    }
-
-    rtl_buffer = (uint8_t*)malloc(out_block_size * sizeof(uint8_t));
 
     if (vm.count("device") > 0) {
         dev_index = verbose_device_search(dev_given.c_str());
@@ -221,6 +232,10 @@ int main(int argc, char* argv[])
     verbose_set_sample_rate(dev, (uint32_t)rate);
 
     rate = (double)rtlsdr_get_sample_rate(dev);
+    if (rate == 0) {
+        rtlsdr_close(dev);
+        exit(1);
+    }
 
     /* Set the frequency */
     verbose_set_frequency(dev, (uint32_t)freq);
@@ -244,6 +259,16 @@ int main(int argc, char* argv[])
 
     /* Reset endpoint before we start reading from it (mandatory) */
     verbose_reset_buffer(dev);
+
+    // Samples received during setup are discarded: the queue is enabled just
+    // before the main loop.
+    rtl_rx_state rx((uint32_t)rate);
+    rx.queue.max_blocks = 128;
+
+    std::thread rx_thread([&rx] {
+        rtlsdr_read_async(dev, rx_callback, &rx, NUM_TRANSFERS, TRANSFER_LENGTH);
+        rx.finished = true;
+    });
 
     // Sleep setup time
     std::this_thread::sleep_for(std::chrono::milliseconds(int64_t(1000 * setup_time)));
@@ -286,72 +311,58 @@ int main(int argc, char* argv[])
     unsigned long long last_update_samps = 0;
 
 
-    if (int_second) {
-        time_now = vrt_time_now();
-        struct vrt_time_ps new_time = vrt_time_now();
-        while (time_now.seconds==new_time.seconds)
-            new_time = vrt_time_now();
-    }
-
     // Run this loop until either time expired (if a duration was given), until
     // the requested number of samples were collected (if such a number was
     // given), or until Ctrl-C was pressed.
 
     uint32_t frame_count = 0;
 
-    uint32_t len;
-    int32_t status=0;
-    uint32_t num_words_read=0;
+    vrt_rx_packetizer packetizer(samps_per_buff);
+    std::vector<int16_t>& bodydata = packetizer.body;
 
-    int16_t bodydata[samps_per_buff*2];
+    struct vrt_time_ps time_first_sample = {0, 0};
 
-    // Create a circular buffer with a capacity for xxx.
-    boost::circular_buffer<int8_t> cb(samps_per_buff*3*2);
+    uint64_t dropped_reported = 0;
+    auto last_drop_report = start_time;
+    bool stream_failed = false;
 
     // flush merge queue
     if (merge)
         while ( zmq_recv(merge_zmq, buffer, 100000, ZMQ_NOBLOCK) > 0 ) { }
 
+    rx.queue.int_second = int_second;
+    rx.queue.enabled = true;
+
     while (not stop_signal_called) {
 
         const auto now = std::chrono::steady_clock::now();
 
-        r = rtlsdr_read_sync(dev, rtl_buffer, out_block_size, &n_read);
-        if (r < 0) {
-            fprintf(stderr, "WARNING: sync read failed.\n");
+        if (rx.finished) {
+            fprintf(stderr, "Error: RTL-SDR stopped streaming.\n");
+            stream_failed = true;
             break;
         }
-        // stuff
-        num_words_read = n_read/2;
-        // printf("buffer bytes read: %u\n", n_read);
-        for (uint32_t i = 0; i < n_read; i++) {
-            cb.push_back( (int16_t)rtl_buffer[i]-127);
-        }
 
-        while (cb.size() > 2*samps_per_buff ) {
-            // printf("circular: %li\n", cb.size());
+        const auto on_packet = [&](uint64_t packet_first_sample, bool after_gap) {
 
-            time_now = vrt_time_now();
+            // Skip a packet count, so that consumers see a lost frame.
+            if (after_gap)
+                frame_count++;
+
+            time_now = vrt_time_add_samples(time_first_sample, packet_first_sample, rate);
 
             if (first_frame) {
                 std::cout << boost::format(
-                                 "First frame: %u samples, %u full secs, %.09f frac secs")
-                                 % n_read % time_now.seconds
+                                 "First frame: %u full secs, %.09f frac secs")
+                                 % time_now.seconds
                                  % ((double)time_now.frac_ps/1e12)
                           << std::endl;
                 first_frame = false;
             }
 
-            int8_t this_sample;
-            for (uint32_t i = 0; i < 2*samps_per_buff; i++) {
-                this_sample = cb.front();
-                cb.pop_front();
-                bodydata[i] = this_sample;
-            }
+            num_total_samps += samps_per_buff;
 
-            num_total_samps += num_words_read;
-
-            p.body = bodydata;
+            p.body = bodydata.data();
             p.header.packet_count = (uint8_t)frame_count%16;
             p.fields.integer_seconds_timestamp = time_now.seconds;
             p.fields.fractional_seconds_timestamp = time_now.frac_ps;
@@ -380,7 +391,6 @@ int main(int argc, char* argv[])
                 /* VRT Configure. Note that context packets cannot have a trailer word. */
                 vrt_init_context_packet(&pc);
 
-                time_now = vrt_time_now();
                 pc.fields.integer_seconds_timestamp = time_now.seconds;
                 pc.fields.fractional_seconds_timestamp = time_now.frac_ps;
 
@@ -424,7 +434,7 @@ int main(int argc, char* argv[])
                 /* Parse header */
                 if (rv < 0) {
                     fprintf(stderr, "Failed to parse header: %s\n", vrt_string_error(rv));
-                    break;
+                    return;
                 }
                 offset += rv;
 
@@ -435,7 +445,7 @@ int main(int argc, char* argv[])
                     rv = vrt_read_fields(&h, buffer + offset, size - offset, &f, true);
                     if (rv < 0) {
                         fprintf(stderr, "Failed to parse fields section: %s\n", vrt_string_error(rv));
-                        break;
+                        return;
                     }
                     offset += rv;
 
@@ -443,7 +453,7 @@ int main(int argc, char* argv[])
                     rv = vrt_read_if_context(buffer + offset, ZMQ_BUFFER_SIZE - offset, &c, true);
                     if (rv < 0) {
                         fprintf(stderr, "Failed to parse IF context section: %s\n", vrt_string_error(rv));
-                        break;
+                        return;
                     }
 
                     if (c.has.rf_reference_frequency || c.has.if_band_offset) {
@@ -484,7 +494,7 @@ int main(int argc, char* argv[])
             }
 
             if (bw_summary) {
-                last_update_samps += num_words_read;
+                last_update_samps += samps_per_buff;
                 const auto time_since_last_update = now - last_update;
                 if (time_since_last_update > std::chrono::seconds(1)) {
                     const double time_since_last_update_s =
@@ -514,6 +524,21 @@ int main(int argc, char* argv[])
                     std::cout << std::endl;
                 }
             }
+        };
+
+        vrt_rx_block block;
+        if (vrt_rx_pop(&rx.queue, &block, &time_first_sample, std::chrono::milliseconds(1))) {
+            packetizer.feed(block, on_packet);
+            vrt_rx_recycle(&rx.queue, &block);
+        }
+
+        const uint64_t dropped_total = rx.queue.dropped_driver + rx.queue.dropped_queue + packetizer.dropped_partial;
+        if (dropped_total != dropped_reported and now - last_drop_report > std::chrono::seconds(1)) {
+            fprintf(stderr, "Warning: lost %llu samples (%llu in total).\n",
+                (unsigned long long)(dropped_total - dropped_reported),
+                (unsigned long long)dropped_total);
+            dropped_reported = dropped_total;
+            last_drop_report = now;
         }
 
         // Merge
@@ -542,14 +567,28 @@ int main(int argc, char* argv[])
                   << std::endl;
         const double rate = (double)num_total_samps / actual_duration_seconds;
         std::cout << (rate / 1e6) << " Msps." << std::endl;
+
+        const uint64_t dropped_driver = rx.queue.dropped_driver;
+        const uint64_t dropped_queue  = rx.queue.dropped_queue;
+        std::cout << boost::format("Lost %d samples (%d in the device or driver, %d in the queue, %d in cut packets).")
+                         % (dropped_driver + dropped_queue + packetizer.dropped_partial)
+                         % dropped_driver % dropped_queue % packetizer.dropped_partial
+                  << std::endl;
     }
 
     /* clean up */
+    // Cancelling has no effect until rtlsdr_read_async() is up and running.
+    while (not rx.finished) {
+        rtlsdr_cancel_async(dev);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    rx_thread.join();
+
     rtlsdr_set_bias_tee(dev, false);
     rtlsdr_close(dev);
 
     // finished
     std::cout << std::endl << "Done!" << std::endl << std::endl;
 
-    return EXIT_SUCCESS;
+    return stream_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -141,7 +141,7 @@ vrt_forwarder: src/vrt_forwarder.cpp
 
 rtlsdr_to_vrt: convenience.o src/rtlsdr_to_vrt.cpp
 		${CXX} -O3 $(INCLUDES) $(LIBS) $(CFLAGS) convenience.o src/rtlsdr_to_vrt.cpp -o rtlsdr_to_vrt \
-		$(BOOSTLIBS) -lzmq -lvrt -lrtlsdr
+		$(BOOSTLIBS) -lpthread -lzmq -lvrt -lrtlsdr
 
 airspy_to_vrt: src/airspy_to_vrt.cpp
 		${CXX} -O3 $(INCLUDES) $(LIBS) $(CFLAGS) src/airspy_to_vrt.cpp -o airspy_to_vrt \
